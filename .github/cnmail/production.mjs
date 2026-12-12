@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 
 const upstream = 'dreamhunter2333/cloudflare_temp_email';
 const account = '128a9ef8b2ba16d6bce55b39c5446fba';
@@ -110,6 +111,54 @@ function frontendEntry(html) {
   return entry;
 }
 
+async function prepareFrontend(directory, token) {
+  const script = `/workers/scripts/${frontend}`;
+  const types = {
+    '.css': 'text/css', '.html': 'text/html', '.ico': 'image/x-icon',
+    '.js': 'application/javascript', '.png': 'image/png',
+    '.wasm': 'application/wasm', '.webmanifest': 'application/manifest+json',
+  };
+  const manifest = {};
+  const files = new Map();
+  for (const file of readdirSync(directory, { recursive: true, withFileTypes: true })) {
+    if (file.isDirectory()) continue;
+    const absolute = join(file.parentPath, file.name);
+    const extension = extname(file.name);
+    const type = types[extension];
+    if (!file.isFile() || !type) throw new Error(`Unsupported frontend asset: ${file.name}`);
+    const content = readFileSync(absolute);
+    const base64 = content.toString('base64');
+    const hash = createHash('sha256').update(base64 + extension.slice(1)).digest('hex').slice(0, 32);
+    manifest[absolute.slice(directory.length)] = { hash, size: content.length };
+    files.set(hash, { base64, type });
+  }
+  const session = await cf(`${script}/assets-upload-session`, token, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ manifest }),
+  });
+  if (!session.jwt || !Array.isArray(session.buckets)) throw new Error('Invalid frontend upload session');
+  let completion = session.buckets.length ? undefined : session.jwt;
+  for (const bucket of session.buckets) {
+    const form = new FormData();
+    for (const hash of bucket) {
+      const asset = files.get(hash);
+      if (!asset) throw new Error('Cloudflare requested an unknown frontend asset');
+      form.set(hash, new Blob([asset.base64], { type: asset.type }), hash);
+    }
+    const result = await cf('/workers/assets/upload?base64=true', session.jwt, { method: 'POST', body: form });
+    completion = result?.jwt ?? completion;
+  }
+  if (!completion) throw new Error('Frontend asset upload did not complete');
+  const settings = await cf(`${script}/settings`, token);
+  if (settings.bindings.length) throw new Error('Unexpected bindings on the static frontend Worker');
+  const form = new FormData();
+  form.set('metadata', new Blob([JSON.stringify({
+    compatibility_date: settings.compatibility_date,
+    compatibility_flags: settings.compatibility_flags,
+    assets: { jwt: completion, config: { not_found_handling: 'single-page-application' } },
+  })], { type: 'application/json' }));
+  return { script, form };
+}
+
 async function deploy() {
   const token = need('CLOUDFLARE_API_TOKEN');
   const tag = need('RELEASE_TAG');
@@ -126,11 +175,7 @@ async function deploy() {
   if (!html.includes(config)) throw new Error('Unexpected frontend release configuration format');
   const entry = frontendEntry(html);
   writeFileSync(index, html.replace(config, config.replace('{}', JSON.stringify({ API_BASE: apiUrl, DEFAULT_LANG: 'zh' }))));
-  const configPath = join(dir, 'frontend.json');
-  writeFileSync(configPath, JSON.stringify({
-    name: frontend, compatibility_date: '2025-12-06', workers_dev: true, preview_urls: false,
-    assets: { directory: assets, not_found_handling: 'single-page-application' },
-  }));
+  const frontendUpload = await prepareFrontend(assets, token);
   const script = `/workers/scripts/${backend}`;
   const metadata = await cf(`${script}/settings`, token);
   const { bindings, compatibility_date, compatibility_flags, observability, logpush, tail_consumers, placement } = metadata;
@@ -145,9 +190,9 @@ async function deploy() {
   })], { type: 'application/json' }));
   form.set('worker.js', new Blob([readFileSync(join(dir, 'worker.js'))], { type: 'application/javascript+module' }), 'worker.js');
   await cf(script, token, { method: 'PUT', body: form });
-  execFileSync('npx', ['--yes', 'wrangler@4.53.0', 'deploy', '--config', configPath], {
-    stdio: 'inherit', env: { ...process.env, WRANGLER_SEND_METRICS: 'false' },
-  });
+  console.log(`Published ${backend}.`);
+  await cf(frontendUpload.script, token, { method: 'PUT', body: frontendUpload.form });
+  console.log(`Published ${frontend}.`);
   for (let attempt = 0; attempt < 6; attempt++) {
     const page = await fetch(`${frontendUrl}/?deployment_check=${Date.now()}`, { signal: AbortSignal.timeout(15000) });
     if (await publicVersion() === tag && page.ok && (await page.text()).includes(entry)) {
